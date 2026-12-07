@@ -105,6 +105,32 @@ def auto_fps(source_fps: float, duration_sec: float) -> int:
     else:                         return 3
 
 
+def scene_boundaries_from_csv(csv_path, min_gap: int = 2) -> set:
+    """
+    scenes.csv（`sec,scene` 逐秒标签）→ 场景边界秒数集合。
+    标签发生变化的秒数即边界，间隔 < min_gap 的合并。
+    """
+    p = Path(csv_path)
+    if not p.exists():
+        return set()
+
+    labels = []
+    for line in p.read_text(encoding="utf-8").splitlines():
+        line = line.strip()
+        if not line or line.lower().startswith("sec"):
+            continue
+        parts = line.split(",")
+        if len(parts) >= 2:
+            labels.append(parts[1].strip())
+
+    bounds = []
+    for i in range(1, len(labels)):
+        if labels[i] != labels[i - 1]:
+            if not bounds or i - bounds[-1] >= min_gap:
+                bounds.append(i)
+    return set(bounds)
+
+
 # ── CLIP Semantic Indexing ─────────────────────────────────────────
 
 def _get_auto_device():
@@ -912,12 +938,8 @@ def build_fused_prompt(avis_dir: Path, with_tracks: bool = True) -> str:
             labels = [r.split(",")[1].strip() for r in rows if "," in r]
             dist = collections.Counter(labels)
             dist_s = ", ".join(f"{k} {v/len(labels)*100:.0f}%" for k, v in dist.most_common())
-            # boundary = scene changes, merged if < min_gap(2s) — mirrors SceneClassifier.boundaries
-            bounds = []
-            for i in range(1, len(labels)):
-                if labels[i] != labels[i - 1]:
-                    if not bounds or i - bounds[-1] >= 2:
-                        bounds.append(i)
+            # boundary = scene changes, merged if < min_gap(2s)
+            bounds = sorted(scene_boundaries_from_csv(sc_path, min_gap=2))
             bstr = ", ".join(f"{t}s" for t in bounds[:15]) + ("…" if len(bounds) > 15 else "")
             parts.append("## 结构（场景分类，逐秒标签）")
             parts.append(f"- 时长 {len(labels)}s | **{len(bounds)} 个场景边界** @ {bstr or '无'}")
@@ -1088,29 +1110,28 @@ def encode_video(video_path: Path, output_dir: Path = None,
     scenes_path = avis_dir / "scenes.csv"
     n_boundaries = 0
     print("\n[4/6] Classifying scenes...")
-    if has_mv:
-        from scene_classifier import SceneClassifier
-        sc = SceneClassifier(str(mv_path))
-        sc.classify(orientation=orient)
-        scene_w = sc.weights(format_type=fmt)
-        # Trim/pad
-        if len(scene_w) > int(dur) + 1:
-            scene_w = scene_w[:int(dur) + 1]
-        elif len(scene_w) < int(dur) + 1:
-            import numpy as np
-            pad = np.ones(int(dur) + 1 - len(scene_w)) * 0.8
-            scene_w = np.concatenate([scene_w, pad])
-        vbound = set(sc.boundaries(min_gap=1))
-        n_boundaries = len(vbound)
-        # Save scenes CSV
-        ss = sc.per_second()
-        ss.to_csv(scenes_path, header=["scene"])
-        print(f"  Scenes: {dict(ss.value_counts())} | {n_boundaries} boundaries")
-    else:
-        import numpy as np
-        scene_w = np.ones(int(dur) + 1) * 0.8
-        vbound = set()
-        print("  No MV — using uniform weights")
+    import numpy as np
+    n_secs = int(dur) + 1
+    scene_w = np.ones(n_secs) * 0.8
+    try:
+        from scene_classifier import analyze_scenes, write_scenes_csv
+        # 场景信号基于视频本身（MV 只影响抽帧策略，不再是前提条件）
+        info = analyze_scenes(str(video))
+        if info["labels"]:
+            write_scenes_csv(info["labels"], scenes_path, duration=dur)
+            w = info["weights"]
+            if len(w) > n_secs:
+                w = w[:n_secs]
+            elif len(w) < n_secs:
+                w = np.concatenate([w, np.ones(n_secs - len(w)) * 0.8])
+            scene_w = w
+            # 与信息层口径一致（间隔 < 2s 的边界合并成一个）
+            n_boundaries = len(scene_boundaries_from_csv(scenes_path, min_gap=2))
+            print(f"  Scenes: {info['distribution']} | {n_boundaries} boundaries")
+        else:
+            print("  No scene labels — using uniform weights")
+    except Exception as e:
+        print(f"  ⚠ Scene classification failed — using uniform weights: {e}")
 
     # --- Step 5: Scoring ---
     timeline_path = avis_dir / "timeline.csv"
@@ -1310,12 +1331,15 @@ def clip_from_avis(avis_dir: Path, max_clips: int = 3,
     score = tl["score"].to_numpy()
 
     # Visual boundaries
-    vbound = set()
-    if has_mv:
-        from scene_classifier import SceneClassifier
-        sc = SceneClassifier(str(mv_path))
-        sc.classify(orientation=orient)
-        vbound = set(sc.boundaries(min_gap=1))
+    scenes_path = avis_dir / "scenes.csv"
+    vbound = scene_boundaries_from_csv(scenes_path, min_gap=1)
+    if not vbound and not scenes_path.exists():
+        # 老 AVIS 目录没有 scenes.csv：现算一次边界（不阻断 clip）
+        try:
+            from scene_classifier import detect_scene_boundaries
+            vbound = {int(round(b)) for b in detect_scene_boundaries(str(video_path), min_gap=1)}
+        except Exception as e:
+            print(f"  ⚠ 场景边界检测失败，clip 不做视觉吸附: {e}")
 
     # --- Scoring ---
     threshold = 1.0
